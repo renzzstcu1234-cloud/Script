@@ -30,22 +30,26 @@ local C = {
 local CONFIG = {
 	Enabled = false,
 	AggressiveMode = false, -- parry walau membelakangi killer
+	AntiFakeParry = true,   -- parry hanya jika killer menghadap dan menyerang ke arah kita
 	Range = 14,             -- Parry Radius (studs)
 	Cooldown = 0.5,         -- detik
-	ShowRadius = false,     -- ESP Parry Radius
+	ShowRange = false,      -- Show Parry Range (lingkaran biru)
 	ESPSurvivor = false,    -- highlight survivor
 	ESPKiller = false,      -- highlight killer
 	ESPName = false,        -- nama survivor & killer
 	ESPPallet = false,      -- pallet (nama dari sumber Anda)
 	ESPWindow = false,      -- window/vault (nama dari sumber Anda)
 	ESPGenerator = false,   -- generator (nama BELUM diverifikasi)
-	Aimlock = false,        -- aimlock hanya ke Killer
-	AimFov = 90,            -- derajat total (sudut pandang kiri-kanan)
-	AimSmooth = 0.3,        -- 0.05 = sangat halus, 1 = langsung
 }
 
 -- [UNCALIBRATED] 1 = tepat menghadap, 0 = tegak lurus, -1 = membelakangi.
 local FACE_MIN_DOT = 0.3
+
+-- Killer yang dikecualikan dari Anti Fake Parry: parry setiap kali menyerang.
+-- Nama harus huruf kecil.
+local ANTI_FAKE_BYPASS = {
+	["the slasher"] = true,
+}
 
 -- ===== Helper =====
 local function make(class, props)
@@ -122,9 +126,20 @@ local function getGuiParent()
 	return playerGui
 end
 
--- Satu tempat untuk mengecek tim Killer, dipakai oleh parry, aimlock, dan ESP.
+-- Satu tempat untuk mengecek tim Killer, dipakai oleh parry dan ESP.
 local function isKillerPlayer(p)
 	return p.Team ~= nil and p.Team.Name == "Killer"
+end
+
+-- true jika killer ini termasuk daftar pengecualian Anti Fake Parry.
+local function isBypassKiller(p, kChar)
+	local names = { p.Name, p.DisplayName, kChar.Name }
+	for _, n in ipairs(names) do
+		if type(n) == "string" and ANTI_FAKE_BYPASS[string.lower(n)] then
+			return true
+		end
+	end
+	return false
 end
 
 -- ===== Auto Parry: ID animasi (dari sumber Anda) =====
@@ -427,6 +442,25 @@ local function isThreat(model)
 	return nil
 end
 
+-- Mencatat ID animasi killer yang belum ada di daftar, sekali per ID (untuk diagnosis).
+local loggedUnknown = {}
+local function logUnknownAnims(kChar)
+	local hum = kChar:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		return
+	end
+	for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+		local raw = track.Animation and track.Animation.AnimationId
+		local id = type(raw) == "string" and string.match(raw, "%d+")
+		if id and not W_VALID_PARRY_IDS[id] and not W_SKIP_IDS[id] and not loggedUnknown[id] then
+			loggedUnknown[id] = true
+			print("[MYERS UNKNOWN ANIM] killer=" .. kChar.Name .. " id=" .. id)
+		end
+	end
+end
+
+-- true jika karakter lokal menghadap ke killer.
 local function isFacing(root, kRoot)
 	local toK = Vector3.new(kRoot.Position.X - root.Position.X, 0, kRoot.Position.Z - root.Position.Z)
 	if toK.Magnitude < 0.01 then
@@ -438,6 +472,20 @@ local function isFacing(root, kRoot)
 		return false
 	end
 	return flat.Unit:Dot(toK.Unit) >= FACE_MIN_DOT
+end
+
+-- true jika killer sedang menghadap ke karakter kita (dipakai Anti Fake Parry).
+local function killerFacingUs(root, kRoot)
+	local toUs = Vector3.new(root.Position.X - kRoot.Position.X, 0, root.Position.Z - kRoot.Position.Z)
+	if toUs.Magnitude < 0.01 then
+		return true
+	end
+	local look = kRoot.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 0.01 then
+		return false
+	end
+	return flat.Unit:Dot(toUs.Unit) >= FACE_MIN_DOT
 end
 
 local lastParry = 0
@@ -460,14 +508,20 @@ local loopConn = RunService.Heartbeat:Connect(function()
 			local kRoot = kChar:FindFirstChild("HumanoidRootPart")
 			if hum and hum.Health > 0 and kRoot then
 				local inRange = (kRoot.Position - root.Position).Magnitude <= CONFIG.Range
-				local directionOK = CONFIG.AggressiveMode or isFacing(root, kRoot)
-				if inRange and directionOK then
-					local track = isThreat(kChar)
-					if track then
-						handledTracks[track] = true
-						lastParry = os.clock()
-						task.spawn(performParry)
-						return
+				if inRange then
+					logUnknownAnims(kChar)
+					-- Killer pengecualian (The Slasher) melewati semua cek arah: parry setiap kali menyerang.
+					local bypass = isBypassKiller(p, kChar)
+					local directionOK = bypass or CONFIG.AggressiveMode or isFacing(root, kRoot)
+					local targetedOK = bypass or (not CONFIG.AntiFakeParry) or killerFacingUs(root, kRoot)
+					if directionOK and targetedOK then
+						local track = isThreat(kChar)
+						if track then
+							handledTracks[track] = true
+							lastParry = os.clock()
+							task.spawn(performParry)
+							return
+						end
 					end
 				end
 			end
@@ -475,57 +529,10 @@ local loopConn = RunService.Heartbeat:Connect(function()
 	end
 end)
 
--- ===== Aimlock (hanya Killer) =====
-local AIM_BIND = "MyersAimlock"
+-- ===== Show Parry Range (lingkaran putus-putus biru di tanah) =====
+local rangeFolder = make("Folder", { Name = "MyersRange", Parent = workspace })
 
--- Mengembalikan bagian tubuh Killer terdekat ke arah pandang, dalam batas AimFov. Survivor tidak pernah dipilih.
-local function findKillerAimPart(cam)
-	local origin = cam.CFrame.Position
-	local look = cam.CFrame.LookVector
-	local bestPart, bestAngle = nil, math.huge
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= LocalPlayer and isKillerPlayer(p) and p.Character then
-			local kChar = p.Character
-			local hum = kChar:FindFirstChildOfClass("Humanoid")
-			local part = kChar:FindFirstChild("Head") or kChar:FindFirstChild("HumanoidRootPart")
-			if hum and hum.Health > 0 and part then
-				local dir = part.Position - origin
-				if dir.Magnitude > 0.1 then
-					local angle = math.deg(math.acos(math.clamp(look:Dot(dir.Unit), -1, 1)))
-					if angle <= CONFIG.AimFov / 2 and angle < bestAngle then
-						bestAngle = angle
-						bestPart = part
-					end
-				end
-			end
-		end
-	end
-	return bestPart
-end
-
-local function aimlockStep()
-	if not CONFIG.Aimlock then
-		return
-	end
-	local cam = workspace.CurrentCamera
-	if not cam then
-		return
-	end
-	local part = findKillerAimPart(cam)
-	if not part then
-		return
-	end
-	local goal = CFrame.lookAt(cam.CFrame.Position, part.Position)
-	local alpha = math.clamp(CONFIG.AimSmooth, 0.05, 1)
-	cam.CFrame = cam.CFrame:Lerp(goal, alpha)
-end
-
-RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, aimlockStep)
-
--- ===== ESP Parry Radius (lingkaran putus-putus magenta di tanah) =====
-local radiusFolder = make("Folder", { Name = "MyersRadius", Parent = workspace })
-
-local RING_COLOR = Color3.fromRGB(230, 60, 255)
+local RING_COLOR = Color3.fromRGB(60, 140, 255)
 local RING_SEGMENTS = 24
 local RING_FILL = 0.55
 local RING_THICK = 0.25
@@ -533,7 +540,7 @@ local ringParts = {}
 
 for i = 1, RING_SEGMENTS do
 	ringParts[i] = make("Part", {
-		Name = "ParryRingSeg",
+		Name = "RangeSeg",
 		Anchored = true,
 		CanCollide = false,
 		CanTouch = false,
@@ -543,15 +550,15 @@ for i = 1, RING_SEGMENTS do
 		Color = RING_COLOR,
 		Transparency = 1,
 		Size = Vector3.new(0.5, 0.12, RING_THICK),
-		Parent = radiusFolder,
+		Parent = rangeFolder,
 	})
 end
 
-local radiusConn = RunService.RenderStepped:Connect(function()
+local rangeConn = RunService.RenderStepped:Connect(function()
 	local char = LocalPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local show = CONFIG.ShowRadius and CONFIG.Enabled and root and hum and hum.Health > 0
+	local show = CONFIG.ShowRange and CONFIG.Enabled and root and hum and hum.Health > 0
 
 	if not show then
 		for _, p in ipairs(ringParts) do
@@ -675,21 +682,4 @@ local objHL = {}
 
 local function scanObjects()
 	local wanted = {}
-	for _, d in ipairs(workspace:GetDescendants()) do
-		local kind, target = classify(d)
-		if kind and target.Parent and CONFIG["ESP" .. kind] then
-			wanted[target] = kind
-		end
-	end
-	for target, hl in pairs(objHL) do
-		if not wanted[target] or not target.Parent then
-			hl:Destroy()
-			objHL[target] = nil
-		end
-	end
-	for target, kind in pairs(wanted) do
-		if not objHL[target] then
-			objHL[target] = make("Highlight", {
-				Name = "MyersObj_" .. kind,
-				Adornee = target,
-				DepthMode = En
+	for _, d in ipairs(workspace:GetDescend
